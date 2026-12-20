@@ -223,6 +223,65 @@ def rk4_step(
     return u1, v1
 
 
+@partial(jax.jit, static_argnames=("n_steps", "nl_fn", "substeps"))
+def solve_strang(
+    gamma2_mu: Float[Array, " N"],
+    omega_mu_squared: Float[Array, " N"],
+    dt: float,
+    n_steps: int,
+    nl_fn: Callable[[Float[Array, " N"]], Float[Array, " N"]] | None = None,
+    u0: Float[Array, " N"] | None = None,
+    v0: Float[Array, " N"] | None = None,
+    *,
+    substeps: int = 1,
+) -> tuple[
+    tuple[Float[Array, " N"], Float[Array, " N"]],
+    Float[Array, "T N"],
+    Float[Array, "T N"],
+]:
+    """Integrate unforced damped modes with nonlinear restoring force nl_fn(q).
+
+    Solves q'' + gamma2_mu * q' + omega_mu_squared * q + nl_fn(q) = 0.
+    Each substep brackets the exact linear flow with two half velocity kicks.
+    The n_steps outputs include the initial state and are spaced dt apart.
+    Only the output grid is stored. Use float64 for long phase-sensitive runs.
+    """
+    if n_steps < 1 or substeps < 1:
+        raise ValueError("n_steps and substeps must be positive")
+    h = dt / substeps
+    # Exponentiate in (q, h*v) coordinates to avoid large unscaled stiffness entries.
+    stiffness = omega_mu_squared * h**2
+    generator = jnp.stack(
+        [
+            jnp.stack([jnp.zeros_like(stiffness), jnp.ones_like(stiffness)], axis=-1),
+            jnp.stack([-stiffness, -gamma2_mu * h], axis=-1),
+        ],
+        axis=-2,
+    )
+    flow = jax.vmap(jax.scipy.linalg.expm)(generator)
+    a, b = flow[:, 0, 0], flow[:, 0, 1] * h
+    c, d = -omega_mu_squared * b, flow[:, 1, 1]
+
+    def kick(q, v):
+        return v if nl_fn is None else v - (h / 2) * nl_fn(q)
+
+    def advance(_, state):
+        q, v = state
+        v = kick(q, v)
+        q, v = a * q + b * v, c * q + d * v
+        return q, kick(q, v)
+
+    def sample(state, _):
+        state = jax.lax.fori_loop(0, substeps, advance, state, unroll=min(substeps, 8))
+        return state, state
+
+    dtype = jnp.result_type(flow, *(x for x in (u0, v0) if x is not None))
+    q0 = jnp.zeros_like(stiffness, dtype=dtype) if u0 is None else u0.astype(dtype)
+    v0 = jnp.zeros_like(stiffness, dtype=dtype) if v0 is None else v0.astype(dtype)
+    final, (q, v) = jax.lax.scan(sample, (q0, v0), None, length=n_steps - 1)
+    return final, jnp.concatenate([q0[None], q]), jnp.concatenate([v0[None], v])
+
+
 @partial(
     jax.jit,
     static_argnames=(
@@ -251,8 +310,10 @@ def solve_sv_one_step(
     Implements the one-step Verlet scheme using an integer time grid
     where positions and velocities are at integer steps.
     See:
-    - "Geometric numerical integration illustrated by the Stoermer-Verlet method", Hairer et al. 2003
-    - "Learning Nonlinear Dynamics in Physical Modelling Synthesis using Neural Ordinary Differential Equations", Zheleznov et al. 2025
+    - Hairer et al. (2003), "Geometric numerical integration illustrated by
+      the Stoermer-Verlet method"
+    - Zheleznov et al. (2025), "Learning Nonlinear Dynamics in Physical
+      Modelling Synthesis using Neural Ordinary Differential Equations"
 
     Parameters
     ----------
@@ -454,7 +515,7 @@ def solve_sv_one_step_staggered(
         v_half_next = alpha * v_half + beta * f
         q_next = q + dt * v_half_next
 
-        # Convert half-step velocity to full-step velocity: v_n = (v_half_{n-1/2} + v_half_{n+1/2}) / 2
+        # Average the adjacent half-step velocities to obtain v_n.
         v_next = (v_half + v_half_next) / 2.0
 
         return (q_next, v_half_next), (q_next, v_next)
@@ -516,7 +577,8 @@ def solve_sv_two_step(
     Solve using two-step Störmer-Verlet scheme with same interface as solve_sv_leapfrog.
 
     Implements the two-step Verlet scheme that can handle both initial conditions
-    and external excitations. Combines functionality of solve_sv_excitation and solve_sv_ic.
+    and external excitations. Combines the functionality of solve_sv_excitation
+    and solve_sv_ic.
 
     Parameters
     ----------
@@ -561,7 +623,7 @@ def solve_sv_two_step(
     a1 = (2.0 - dt**2 * omega_mu_squared) / (1.0 + gamma_mu * dt)
     a2 = (gamma_mu * dt - 1.0) / (1.0 + gamma_mu * dt)
 
-    # Initialize first two states - note: q0 is at t=0, q1 should include first excitation
+    # q0 is at t=0 and q1 includes the first excitation.
     q0 = u0
     first_excitation = xs[0] if xs is not None else None
 
@@ -592,7 +654,7 @@ def solve_sv_two_step(
         return (q, q_next, v_next), (q_next, v_next)
 
     if xs is not None:
-        # With external excitation - process from step 1 onwards (we already handled step 0)
+        # Step zero already includes the first excitation.
         remaining_xs = xs[1:] * b1
         state, outputs = jax.lax.scan(
             advance_state,
