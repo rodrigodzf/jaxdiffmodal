@@ -1,0 +1,5 @@
+order,frames,operation,compile_peak_mib,process_peak_mib
+2,64000,forward,322.9375,322.9375
+4,64000,forward,337.15625,337.15625
+2,64000,loss_grad,431.125,547.953125
+4,64000,loss_grad,390.703125,585.015625
