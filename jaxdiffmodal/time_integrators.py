@@ -7,7 +7,9 @@ import jax
 import jax.numpy as jnp
 from jaxtyping import Array, Float
 
+from jaxdiffmodal import _iit
 from jaxdiffmodal.ftm import PlateParameters, StringParameters
+from jaxdiffmodal.kc import solve_kc as solve_kc
 
 
 def A_inv_vector(
@@ -1104,6 +1106,130 @@ def solve_tf_delta(
     positions = jnp.concatenate([q0[None], q])
     velocities = jnp.concatenate([v0[None], v])
     return (last, sign * last + delta, velocities[-1]), positions, velocities
+
+
+def _iit_force_pair(coupling):
+    if coupling.ndim == 1:
+
+        def force(q):
+            return coupling * q * (coupling @ (q * q))
+
+        def tangent(q, dq):
+            z = coupling * q
+            return (z @ q) * coupling * dq + 2 * z * (z @ dq)
+    else:
+        force = make_vk_nl_fn(coupling)
+
+        def tangent(q, dq):
+            z = coupling @ q
+            return (z @ q) @ (coupling @ dq) + 2 * (z @ dq) @ z
+
+    return force, tangent
+
+
+def solve_iit(
+    damping,
+    stiffness,
+    dt,
+    n_steps,
+    coupling,
+    u0,
+    v0=None,
+    *,
+    strength=1.0,
+    order=2,
+    differentiation="adjoint",
+    sample_loss=None,
+    observations=None,
+):
+    """Free underdamped release with fixed string weights or symmetric plate H.
+
+    Return (positions, velocities), including sample zero. Differentiate damping,
+    stiffness, strength and initial conditions. Hold dt and coupling fixed.
+    Use jax.grad with 'adjoint' or jax.jacfwd with 'forward'. 'autodiff' uses
+    ordinary JAX differentiation of the same steps. For a streaming forward
+    loss, pass sample_loss(q, v, observation) and n_steps-1 observations.
+    The scalar sum excludes sample zero, as in the tracking benchmarks.
+    """
+    if n_steps < 1 or order not in (2, 4):
+        raise ValueError("Expected positive n_steps and order 2 or 4")
+    if differentiation not in ("autodiff", "adjoint", "forward"):
+        raise ValueError("Unknown differentiation method")
+    if coupling.shape != u0.shape and not (
+        coupling.ndim == 3 and coupling.shape[1:] == (u0.size, u0.size)
+    ):
+        raise ValueError("Expected string weights or a stack of square plate matrices")
+    if (observations is None) != (sample_loss is None):
+        raise ValueError("Supply both observations and sample_loss")
+    if observations is not None and len(observations) != n_steps - 1:
+        raise ValueError("Expected one observation per step after sample zero")
+    dt, coupling = jax.lax.stop_gradient((dt, coupling))
+    force, _ = _iit_force_pair(coupling)
+    v0 = jnp.zeros_like(u0) if v0 is None else v0
+    strength = jnp.asarray(strength, dtype=u0.dtype)
+    sign, loss, curvature, b, offset, d = _delta_coefficients(
+        damping, stiffness, dt, True
+    )
+    singular = jnp.abs(b) <= dt * jnp.sqrt(jnp.finfo(b.dtype).eps)
+    params = (loss, curvature, b, offset, -stiffness * b, d, strength)
+    f = strength * force(u0)
+    if order == 2:
+        outgoing = v0 - (dt / 2) * f
+        initial = (u0, offset * u0 + b * outgoing, outgoing)
+        factory = _iit._second
+        unroll = 8
+    else:
+        half = _linear_flow(damping, stiffness, dt, 2, 0)
+        ones, zeros = jnp.ones_like(u0), jnp.zeros_like(u0)
+        a_half, _ = half(ones, zeros, (), 0)
+        b_half, d_half = half(zeros, ones, (), 0)
+        params += (a_half, b_half, d_half)
+        initial = (u0, v0, offset * u0 + b * v0, f)
+        factory = _iit._fourth
+        unroll = 1
+
+    fixed = (dt, sign, singular, coupling)
+
+    def build(h, mirror, mask, weights):
+        return factory(h, mirror, mask, *_iit_force_pair(weights))
+
+    @jax.custom_jvp
+    def analytical(state, coefficients, constants):
+        return build(*constants)(state, coefficients)[0]
+
+    @analytical.defjvp
+    def forward(primals, tangents):
+        state, coefficients, constants = primals
+        primal, push = build(*constants)(state, coefficients)
+        return primal, push(*tangents[:2])
+
+    linearise = build(*fixed)
+
+    def step(state, coefficients):
+        if differentiation == "forward":
+            return analytical(state, coefficients, fixed)
+        return linearise(state, coefficients)[0]
+
+    if differentiation == "forward" and sample_loss is not None:
+
+        def stream(carry, observation):
+            state, total = carry
+            state, (q, v) = step(state, params)
+            return (state, total + sample_loss(q, v, observation)), None
+
+        return jax.lax.scan(
+            stream, (initial, jnp.zeros((), u0.dtype)), observations, unroll=unroll
+        )[0][1]
+
+    if differentiation == "adjoint":
+        q, v = _iit._adjoint_scan(linearise, initial, params, n_steps - 1, unroll)
+    else:
+        _, (q, v) = jax.lax.scan(
+            lambda s, _: step(s, params), initial, None, n_steps - 1, unroll=unroll
+        )
+    if sample_loss is not None:
+        return jnp.sum(jax.vmap(sample_loss)(q, v, observations))
+    return jnp.concatenate((u0[None], q)), jnp.concatenate((v0[None], v))
 
 
 def solve_sinusoidal(
