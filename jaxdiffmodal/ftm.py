@@ -224,6 +224,22 @@ class PlateParameters(PhysicalParameters):
     Ts0: float = 100            # N/m         Surface Tension
     # fmt: on
 
+    @classmethod
+    def steel(cls, loss_factor: float = 0.004) -> "PlateParameters":
+        """Untensioned 200 × 300 × 0.5 mm steel plate with modal loss 2ζ.
+
+        Use damping_term with the Laplacian eigenvalues. For pure bending
+        the velocity coefficient is loss_factor times angular frequency.
+        """
+        if not np.isfinite(loss_factor) or loss_factor < 0:
+            raise ValueError("Expected a finite non-negative loss factor")
+        plate = cls(
+            l1=0.2, l2=0.3, h=0.0005, E=210e9, rho=7850.0, nu=0.3,
+            Ts0=0.0, d1=0.0, d3=0.0,
+        )
+        plate.d3 = loss_factor * np.sqrt(plate.bending_stiffness * plate.density)
+        return plate
+
     @property
     def density(self):
         return self.rho * self.h
