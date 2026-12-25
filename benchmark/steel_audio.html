@@ -1,0 +1,38 @@
+<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Steel plate listening test</title>
+<style>
+*{box-sizing:border-box}body{background:#f4f3ed;color:#173733;font:16px/1.5 system-ui;margin:0}main{max-width:880px;margin:auto;padding:5vh 4vw}h1{font-size:clamp(28px,5vw,46px);letter-spacing:-.04em;margin:8px 0}h2{font-size:19px;margin:0}small{font-size:12px;letter-spacing:.13em;font-weight:700}p{margin:8px 0 20px}button,select{color:inherit;background:white;font:inherit;border:1px solid #b6c4bd;border-radius:8px;padding:10px 14px;cursor:pointer}select{max-width:100%}.row{display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:14px 0}section{margin-top:20px;padding:18px;background:#fff;border-radius:15px}button:hover{border-color:#1d6e65}button.on,#a{background:#15584e;color:white}#b{background:#a4421f;color:white}#status{font-variant-numeric:tabular-nums}canvas{width:100%;height:auto}progress{width:100%;accent-color:#216b60}#legend{color:#15584e;font-weight:600}b{color:#a4421f}footer{margin-top:20px;font-size:14px}
+</style>
+<main><small>MUSICAL ACOUSTICS &nbsp; / &nbsp; 16 kHz MONO</small>
+<h1>Can you hear the difference?</h1>
+<p>Compare a simulated steel plate with a learnt model. Both clips use the same gain and velocity pickup. Start at a comfortable volume.</p>
+<div class="row"><select id="release" aria-label="Release"></select><select id="model" aria-label="Model"><option value="1">Multiscale</option><option value="2" selected>256 steps</option><option value="3">512 steps</option></select></div>
+<section><h2>Listen and identify X</h2>
+<div class="row"><button id="a">A · Reference</button><button id="b">B · Prediction</button><button id="x">Play X</button><button id="stop">Stop</button></div>
+<progress id="time" max="4" value="0"></progress>
+<div class="row"><button id="ga">X is A</button><button id="gb">X is B</button><span id="status" aria-live="polite"></span></div>
+Each guess starts a new random trial. Replay X as often as you like before guessing.</section>
+<section><h2>Magnitude spectrum</h2><div class="row"><select id="segment" aria-label="Time interval"><option value="0">Attack · 0–250 ms</option><option value="1">Decay · 1–4 s</option></select><span id="legend">A · Reference</span><b>B · Prediction</b></div>
+<canvas id="chart" width="1000" height="420" aria-label="RMS magnitude spectra over 0 to 1200 Hz, in dB relative to the strongest peak across clips"></canvas></section>
+<footer>Virtual pickup at (5/13, 7/17) of the plate dimensions. Seed 42, 1% training noise. Four-second clips with a shared 10 ms end fade. These signals represent surface velocity. Air radiation, microphone and room effects are excluded.</footer></main>
+<script>
+const data=__EXAMPLES__;
+const el=id=>document.getElementById(id), player=new Audio(), release=el('release'),model=el('model'),segment=el('segment');
+data.forEach((v,i)=>release.add(new Option(v.label,i)));release.value=3;
+let answer,heard=false,n=0,correct=0;
+function reset(){player.pause();el('time').value=0;answer=Math.random()<.5?'A':'B';heard=false}
+function play(name){player.pause();let index=(name==='X'?answer:name)==='A'?0:+model.value;
+player.src='data:audio/wav;base64,'+data[release.value].clips[index];player.play().then(()=>{if(name==='X')heard=true}).catch(()=>el('status').textContent='Playback interrupted. Try again.')}
+player.ontimeupdate=()=>el('time').value=player.currentTime;
+function guess(g){if(!heard){el('status').textContent='Listen to X first.';return}
+n++;if(g===answer)correct++;el('status').textContent='X was '+answer+'.  '+correct+' / '+n+' correct. New X ready.';reset()}
+function draw(){const ctx=el('chart').getContext('2d'),lines=data[release.value].spectra[segment.value];
+ctx.clearRect(0,0,1000,420);ctx.font='20px system-ui';ctx.fillStyle='#49655e';ctx.strokeStyle='#e2e8e4';ctx.lineWidth=1;
+for(let i=0;i<=7;i++){let y=25+48*i;ctx.fillText(-10*i,12,y+6);ctx.beginPath();ctx.moveTo(65,y);ctx.lineTo(965,y);ctx.stroke()}
+for(let i=0;i<=6;i++)ctx.fillText(i*200+(i===6?' Hz':''),55+i*147,401);
+[0,+model.value].forEach((idx,j)=>{ctx.beginPath();ctx.strokeStyle=j?'#bb4b22':'#12665a';ctx.lineWidth=j?2.5:4;ctx.setLineDash(j?[7,3]:[]);
+lines[idx].forEach((db,i)=>ctx.lineTo(65+900*i*16000/8192/1200,25-4.8*Math.max(db,-70)));ctx.stroke()});ctx.setLineDash([])}
+for(const name of ['a','b','x'])el(name).onclick=()=>play(name.toUpperCase());
+el('stop').onclick=()=>player.pause();el('ga').onclick=()=>guess('A');el('gb').onclick=()=>guess('B');
+release.onchange=model.onchange=()=>{reset();n=correct=0;el('status').textContent='';draw()};segment.onchange=draw;reset();draw();
+</script></html>
