@@ -59,3 +59,28 @@ def test_delta_gradient():
         expected = jax.grad(objective)(k, solve_tf)
         actual = jax.grad(objective)(k, solve_tf_delta)
         np.testing.assert_allclose(actual, expected, atol=1e-11)
+
+
+@pytest.mark.parametrize("solver", [solve_tf, solve_tf_delta])
+def test_critical_mode_gradients(solver):
+    with jax.enable_x64():
+        damping = jnp.array([0.0, 2.0, 2.0])
+        stiffness = jnp.array([0.0, 1.0, 1.0 + 1e-8])
+        q0 = jnp.array([1.0, 0.3, -0.5])
+        v0 = jnp.array([0.2, -0.4, 0.6])
+
+        def objective(d, k):
+            _, q, v = solver(d, k, 0.1, 10, u0=q0, v0=v0)
+            return jnp.sum(q[-1] + v[-1])
+
+        def reference(d, k):
+            def mode(damping, stiffness, q, v):
+                matrix = jnp.array([[0.0, 1.0], [-stiffness, -damping]])
+                return jax.scipy.linalg.expm(0.9 * matrix) @ jnp.array([q, v])
+
+            return jnp.sum(jax.vmap(mode)(d, k, q0, v0))
+
+        for derivative in (jax.jacfwd, jax.jacrev):
+            actual = derivative(objective, (0, 1))(damping, stiffness)
+            expected = derivative(reference, (0, 1))(damping, stiffness)
+            np.testing.assert_allclose(actual, expected, rtol=1e-10, atol=1e-12)

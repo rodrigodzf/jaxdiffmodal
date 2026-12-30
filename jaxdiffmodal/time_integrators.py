@@ -285,22 +285,35 @@ def _linear_flow(damping, stiffness, dt, pieces, terms):
     return propagate
 
 
-def _delta_coefficients(gamma2_mu, omega_mu_squared, dt, mirror):
-    gamma = gamma2_mu / 2
-    theta = dt * jnp.sqrt(omega_mu_squared - gamma**2)
+def _modal_response(gamma, stiffness, dt, mirror):
+    """Evaluate the modal poles and impulse response at and near critical damping."""
+    frequency_squared = stiffness - gamma**2
+    z = dt**2 * frequency_squared
+    small = jnp.abs(z) <= jnp.sqrt(jnp.finfo(z.dtype).eps)
+    # Mask before sqrt so its singular derivative cannot enter the reverse pass.
+    theta = dt * jnp.sqrt(jnp.where(small, 1, frequency_squared))
+    theta = jnp.where(small, 0, theta)
     radius = jnp.exp(-gamma * dt)
-    decay = jnp.expm1(-gamma * dt)
-    loss = jnp.expm1(-gamma2_mu * dt)
-    # delta = q_next - sign * q. Measure the pole angle from 0 or pi.
+    one_minus_cos = z * (0.5 - z / 24)
+    cosine = jnp.where(small, 1 - one_minus_cos, jnp.cos(theta))
+    sinc = jnp.where(small, 1 - z * (1 / 6 - z / 120), jnp.sinc(theta / jnp.pi))
+    # Measure the pole angle from 0 or pi.
     sign = jnp.where(theta > jnp.pi / 2, -1, 1) if mirror else 1
     half_sine = jnp.sin(theta / 2)
     if mirror:
         half_sine = jnp.where(sign < 0, jnp.cos(theta / 2), half_sine)
-    half_angle = 2 * radius * half_sine**2
+    half_angle = radius * jnp.where(small, one_minus_cos, 2 * half_sine**2)
+    return sign, radius, radius * cosine, dt * radius * sinc, half_angle
+
+
+def _delta_coefficients(gamma2_mu, omega_mu_squared, dt, mirror):
+    gamma = gamma2_mu / 2
+    sign, _, real, b, half_angle = _modal_response(gamma, omega_mu_squared, dt, mirror)
+    decay = jnp.expm1(-gamma * dt)
+    loss = jnp.expm1(-gamma2_mu * dt)
     stiffness = decay**2 + 2 * half_angle
-    b = dt * radius * jnp.sinc(theta / jnp.pi)
     offset = sign * (decay - half_angle) + gamma * b
-    return sign, loss, stiffness, b, offset, radius * jnp.cos(theta) - gamma * b
+    return sign, loss, stiffness, b, offset, real - gamma * b
 
 
 def _fourth_order_delta(
@@ -996,13 +1009,8 @@ def solve_tf(
     outgoing0 = v0 + (dt / 2) * (x0 - force(q0))
 
     gamma = gamma2_mu / 2
-    omega = jnp.sqrt(omega_mu_squared - gamma**2)
-    radius = jnp.exp(-gamma * dt)
-    real = radius * jnp.cos(omega * dt)
-    imag = radius * jnp.sin(omega * dt)
-    safe_omega = jnp.where(omega == 0, 1, omega)
-    b1 = jnp.where(omega == 0, radius * dt**2, dt * imag / safe_omega)
-    b = b1 / dt
+    _, radius, real, b, _ = _modal_response(gamma, omega_mu_squared, dt, False)
+    b1 = dt * b
     a1, a2 = 2 * real, -(radius**2)
     q1 = (real + gamma * b) * q0 + b * outgoing0
 
