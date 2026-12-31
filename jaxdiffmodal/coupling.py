@@ -2,7 +2,7 @@ import math
 
 import numpy as np
 from scipy import sparse
-from scipy.linalg import eig  # or eigh if K,M guaranteed symmetric
+from scipy.linalg import eigh, solve_triangular
 from scipy.special import iv, jv  # Bessel functions for circular functions
 
 
@@ -261,7 +261,9 @@ def airy_stress_coefficients(
     Ly: float,
 ) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     r"""
-    Compute Airy stress function coefficients from eigendecomposition.
+    Reproduce the legacy MATLAB coefficient layout for reference comparisons.
+
+    This discards trial-function rows. Use compute_coupling_matrix for simulation.
 
     Processes eigenvalues and eigenvectors from the generalized eigenvalue problem
     $K\phi = \lambda M\phi$ to compute normalized coefficients for the Airy stress
@@ -997,6 +999,37 @@ def H_tensor_rectangular(
     return H0, H1, H2
 
 
+def _airy_axis(count, length, indices):
+    """Orthonormalise the clamped trial functions before forming 2D products."""
+    nodes, weights = np.polynomial.legendre.leggauss(
+        max(64, 3 * (count + 2 * int(indices.max())))
+    )
+    x = (nodes[:, None] + 1) / 2
+    root_weight = np.sqrt(weights[:, None] * length / 2)
+    modes = np.arange(count)
+    parity = (-1) ** modes
+    a = np.pi * modes
+    values = _basis(modes, x, 1.0)
+    second = (
+        -a**2 * np.cos(x * a)
+        + 180 * (1 + parity) * x**2
+        - 24 * (8 + 7 * parity) * x
+        + 12 * (3 + 2 * parity)
+    ) / length**2
+    orthogonal, change = np.linalg.qr(root_weight * values)
+    curvature = solve_triangular(change.T, (root_weight * second).T, lower=True).T
+    bending = curvature.T @ curvature
+    slope = -orthogonal.T @ curvature
+    slope = (slope + slope.T) / 2
+
+    def overlaps(samples):
+        pairs = samples[:, :, None] * samples[:, None, :]
+        return (orthogonal.T * root_weight.T) @ pairs.reshape(len(nodes), -1)
+
+    phase = x * np.pi * indices
+    return bending, slope, overlaps(np.sin(phase)), overlaps(np.cos(phase))
+
+
 def compute_coupling_matrix(
     n_psi,
     n_phi,
@@ -1004,33 +1037,44 @@ def compute_coupling_matrix(
     ly,
     kx_indices,
     ky_indices,
+    *,
+    basis_size=None,
 ):
-    K, M = assemble_K_and_M(n_psi, lx, ly)
+    """Return H0, H1 and H2 for a simply supported rectangular plate.
 
-    # this will give different results than in MATLAB
-    vals, vecs = eig(K, M)
+    Each tensor has shape (n_psi, n_phi, n_phi). The Airy basis has
+    basis_size clamped functions per axis, defaulting to n_psi for compatibility.
+    Transverse coordinates multiply unnormalised sine products. H1 still needs
+    the physical factor sqrt(E * lx * ly / (8 * rho)) for make_vk_nl_fn.
+    """
+    size = n_psi if basis_size is None else basis_size
+    i, j = np.asarray(kx_indices), np.asarray(ky_indices)
+    if n_phi < 1 or i.shape != (n_phi,) or j.shape != (n_phi,):
+        raise ValueError("Expected one pair of indices per transverse mode")
+    if min(lx, ly) <= 0 or size < 1 or not 1 <= n_psi <= size**2:
+        raise ValueError("Invalid dimensions or Airy mode count")
+    for indices in (i, j):
+        if not np.all((indices >= 1) & (indices == np.floor(indices))):
+            raise ValueError("Mode indices must be positive integers")
 
-    coeff0, coeff1, coeff2 = airy_stress_coefficients(n_psi, vals, vecs, lx, ly)
-    H0, H1, H2 = H_tensor_rectangular(
-        coeff0=coeff0,
-        coeff1=coeff1,
-        coeff2=coeff2,
-        Npsi=n_psi,
-        Nphi=n_phi,
-        Lx=lx,
-        Ly=ly,
-        kx=kx_indices,
-        ky=ky_indices,
-    )
+    bx, sx, sin_x, cos_x = _airy_axis(size, lx, i)
+    by, sy, sin_y, cos_y = _airy_axis(size, ly, j)
+    identity = np.eye(size)
+    stiffness = np.kron(bx, identity) + np.kron(identity, by) + 2 * np.kron(sx, sy)
+    values, vectors = eigh(stiffness, subset_by_index=(0, n_psi - 1))
+    if values[0] <= 0:
+        raise ValueError("Airy stiffness must be positive definite")
 
-    H0 = H0[:n_psi, : n_phi * n_phi]
-    H1 = H1[:n_psi, : n_phi * n_phi]
-    H2 = H2[:n_psi, : n_phi * n_phi]
+    def products(x, y):
+        return (x[:, None, :] * y[None, :, :]).reshape(size**2, -1)
 
-    H0 = H0.reshape((n_psi, n_phi, n_phi))
-    H1 = H1.reshape((n_psi, n_phi, n_phi))
-    H2 = H2.reshape((n_psi, n_phi, n_phi))
-    return H0, H1, H2
+    xx = (np.pi * i / lx) ** 2
+    yy = (np.pi * j / ly) ** 2
+    xy = np.pi**2 * i * j / (lx * ly)
+    bracket = products(sin_x, sin_y) * (np.outer(xx, yy) + np.outer(yy, xx)).ravel()
+    bracket -= 2 * products(cos_x, cos_y) * np.outer(xy, xy).ravel()
+    h0 = (vectors.T @ bracket).reshape(n_psi, n_phi, n_phi) * (4 / (lx * ly))
+    return h0, h0 / np.sqrt(values[:, None, None]), h0 / values[:, None, None]
 
 
 # =============================================================================
